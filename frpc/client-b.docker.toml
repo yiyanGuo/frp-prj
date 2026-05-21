@@ -1,0 +1,10 @@
+serverAddr = "frps-server"
+serverPort = 7000
+
+auth.method = "token"
+auth.token = "test-token"
+
+webServer.addr = "0.0.0.0"
+webServer.port = 7402
+webServer.user = "admin"
+webServer.password = "admin"

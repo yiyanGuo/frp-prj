@@ -1,0 +1,77 @@
+services:
+  manager:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: frp-manager
+    ports:
+      - "8000:8000"
+    environment:
+      FRPS_NAME: frps
+      FRPS_PUBLIC_ADDR: frps
+      FRPC_SERVER_ADDR: frps
+      FRPS_BIND_PORT: 7000
+      FRP_AUTH_TOKEN: test-token
+      FRPC_WEB_SERVER_ADDR: 127.0.0.1
+      PORT_POOL_START: 6000
+      PORT_POOL_END: 6100
+      FRONTEND_DIST_PATH: /app/frontend/dist
+    volumes:
+      - ./backend/config:/app/backend/config
+    depends_on:
+      - frps
+    restart: unless-stopped
+
+  frps:
+    image: ghcr.io/fatedier/frps:v0.65.0
+    container_name: frps
+    command: ["-c", "/etc/frp/frps.toml"]
+    ports:
+      - "7000:7000"
+      - "7500:7500"
+      - "6000:6000"
+      - "6001:6001"
+      - "6002:6002"
+      - "6003:6003"
+      - "6004:6004"
+      - "6005:6005"
+    volumes:
+      - ./frps/frps.toml:/etc/frp/frps.toml:ro
+    restart: unless-stopped
+
+  client-a-node:
+    build:
+      context: .
+      dockerfile: docker/client-node/Dockerfile
+    container_name: client-a-node
+    environment:
+      CLIENT_ID: client-a
+      AGENT_TOKEN: agent-token-a
+      CLIENT_MESSAGE: hello client-a
+    depends_on:
+      - manager
+      - frps
+    restart: unless-stopped
+
+  client-b-node:
+    build:
+      context: .
+      dockerfile: docker/client-node/Dockerfile
+    container_name: client-b-node
+    environment:
+      CLIENT_ID: client-b
+      AGENT_TOKEN: agent-token-b
+      CLIENT_MESSAGE: hello client-b
+    depends_on:
+      - manager
+      - frps
+    restart: unless-stopped
+
+  user-node:
+    build:
+      context: .
+      dockerfile: docker/user-node/Dockerfile
+    container_name: user-node
+    depends_on:
+      - frps
+    restart: unless-stopped

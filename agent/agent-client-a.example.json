@@ -1,0 +1,13 @@
+{
+  "clientId": "client-a",
+  "token": "agent-token-a",
+  "managerUrl": "http://127.0.0.1:8000",
+  "managerWsUrl": "ws://127.0.0.1:8000/ws/agent",
+  "frpcConfigPath": "./runtime/client-a/frpc.toml",
+  "frpcAdminUrl": "http://127.0.0.1:7401",
+  "frpcAdminUser": "admin",
+  "frpcAdminPassword": "admin",
+  "localVersionPath": "./runtime/client-a/version.txt",
+  "heartbeatInterval": 10,
+  "reconnectDelay": 3
+}

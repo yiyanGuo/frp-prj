@@ -1,0 +1,14 @@
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+node_modules/
+frontend/dist/
+runtime/
+backend/config/app.db
+backend/config/*.db-journal

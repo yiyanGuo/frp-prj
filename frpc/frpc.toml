@@ -1,0 +1,12 @@
+serverAddr = "frps-server"
+serverPort = 7000
+
+auth.method = "token"
+auth.token = "test-token"
+
+[[proxies]]
+name = "docker-web-test"
+type = "tcp"
+localIP = "demo-web"
+localPort = 80
+remotePort = 6000
