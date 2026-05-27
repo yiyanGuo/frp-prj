@@ -9,15 +9,15 @@ const topology = ref({ server: {}, clients: [], proxies: [] });
 const logs = ref([]);
 const form = ref({
   clientId: "client-a",
-  name: "client-a-web",
+  name: "client-a-service-1",
   type: "tcp",
   localIP: "127.0.0.1",
-  localPort: 8080,
+  localPort: 8081,
   remotePort: "",
 });
 let refreshTimer = null;
 
-const onlineClients = computed(() => topology.value.clients.filter((client) => client.status === "online"));
+const onlineClients = computed(() => topology.value.clients.filter((client) => client.agentStatus === "online"));
 const runningProxies = computed(() => topology.value.proxies.filter((proxy) => proxy.status === "running"));
 const usedPorts = computed(() => topology.value.server?.usedPorts ?? 0);
 
@@ -100,10 +100,10 @@ function statusClass(status) {
   if (["online", "running", "success"].includes(status)) {
     return "bg-emerald-400/10 text-emerald-300 border-emerald-400/30";
   }
-  if (["pending", "reloading"].includes(status)) {
+  if (["pending", "reloading", "checking", "degraded"].includes(status)) {
     return "bg-amber-400/10 text-amber-200 border-amber-400/30";
   }
-  if (["failed", "error"].includes(status)) {
+  if (["failed", "error", "down", "offline"].includes(status)) {
     return "bg-rose-400/10 text-rose-300 border-rose-400/30";
   }
   return "bg-slate-800 text-slate-300 border-slate-700";
@@ -188,7 +188,7 @@ onUnmounted(() => {
               <span class="text-sm text-slate-300">Client</span>
               <select v-model="form.clientId" class="mt-2 w-full rounded-2xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm outline-none focus:border-sky-400">
                 <option v-for="client in topology.clients" :key="client.id" :value="client.id">
-                  {{ client.name }} · {{ client.status }}
+                  {{ client.name }} · Agent {{ client.agentStatus || client.status }}
                 </option>
               </select>
             </label>
@@ -232,9 +232,11 @@ onUnmounted(() => {
                 <thead class="text-xs uppercase tracking-[0.18em] text-slate-500">
                   <tr>
                     <th class="px-3 py-3 font-medium">名称</th>
-                    <th class="px-3 py-3 font-medium">状态</th>
-                    <th class="px-3 py-3 font-medium">版本</th>
-                    <th class="px-3 py-3 font-medium">心跳</th>
+                    <th class="px-3 py-3 font-medium">Agent</th>
+                    <th class="px-3 py-3 font-medium">frpc</th>
+                    <th class="px-3 py-3 font-medium">服务</th>
+                    <th class="px-3 py-3 font-medium">服务明细</th>
+                    <th class="px-3 py-3 font-medium">Health</th>
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-800/80">
@@ -244,10 +246,39 @@ onUnmounted(() => {
                       <div class="font-mono text-xs text-slate-500">{{ client.id }}</div>
                     </td>
                     <td class="px-3 py-3">
-                      <span class="rounded-full border px-2 py-1 text-xs" :class="statusClass(client.status)">{{ client.status }}</span>
+                      <span class="rounded-full border px-2 py-1 text-xs" :class="statusClass(client.agentStatus)">{{ client.agentStatus }}</span>
                     </td>
-                    <td class="px-3 py-3 text-slate-300">v{{ client.configVersion }} / v{{ client.appliedVersion }}</td>
-                    <td class="px-3 py-3 text-slate-400">{{ formatTime(client.lastHeartbeat) }}</td>
+                    <td class="px-3 py-3">
+                      <span class="rounded-full border px-2 py-1 text-xs" :class="statusClass(client.frpcStatus)">{{ client.frpcStatus }}</span>
+                    </td>
+                    <td class="px-3 py-3">
+                      <span class="rounded-full border px-2 py-1 text-xs" :class="statusClass(client.serviceStatus)">{{ client.serviceStatus }}</span>
+                    </td>
+                    <td class="px-3 py-3">
+                      <div class="flex flex-col gap-2">
+                        <div
+                          v-for="service in client.services || []"
+                          :key="service.id"
+                          class="flex items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-950/60 px-3 py-2"
+                        >
+                          <div>
+                            <div class="text-xs font-semibold text-slate-200">{{ service.name }}</div>
+                            <div class="font-mono text-[11px] text-slate-500">{{ service.localIP }}:{{ service.localPort }}</div>
+                          </div>
+                          <span class="rounded-full border px-2 py-1 text-[11px]" :class="statusClass(service.status)">
+                            {{ service.status }}
+                          </span>
+                        </div>
+                        <div v-if="!(client.services || []).length" class="text-xs text-slate-500">暂无明细</div>
+                      </div>
+                    </td>
+                    <td class="px-3 py-3 text-slate-400">
+                      <div>{{ formatTime(client.lastHealthReport || client.lastHeartbeat) }}</div>
+                      <div class="mt-1 text-xs text-slate-500">v{{ client.configVersion }} / v{{ client.appliedVersion }}</div>
+                      <div v-if="client.healthMessage && client.healthMessage !== 'ok'" class="mt-1 max-w-[220px] truncate text-xs text-amber-200">
+                        {{ client.healthMessage }}
+                      </div>
+                    </td>
                   </tr>
                 </tbody>
               </table>
@@ -264,12 +295,13 @@ onUnmounted(() => {
                     <th class="px-3 py-3 font-medium">Client</th>
                     <th class="px-3 py-3 font-medium">映射</th>
                     <th class="px-3 py-3 font-medium">状态</th>
+                    <th class="px-3 py-3 font-medium">服务</th>
                     <th class="px-3 py-3 font-medium">操作</th>
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-800/80">
                   <tr v-if="!topology.proxies.length">
-                    <td colspan="5" class="px-3 py-8 text-center text-slate-500">暂无代理，创建一条 TCP 代理开始演示。</td>
+                    <td colspan="6" class="px-3 py-8 text-center text-slate-500">暂无代理，创建一条 TCP 代理开始演示。</td>
                   </tr>
                   <tr v-for="proxy in topology.proxies" :key="proxy.id">
                     <td class="px-3 py-3 font-semibold text-slate-100">{{ proxy.name }}</td>
@@ -280,6 +312,12 @@ onUnmounted(() => {
                     </td>
                     <td class="px-3 py-3">
                       <span class="rounded-full border px-2 py-1 text-xs" :class="statusClass(proxy.status)">{{ proxy.status }}</span>
+                    </td>
+                    <td class="px-3 py-3">
+                      <div class="text-xs text-slate-400">{{ proxy.serviceName || "未匹配" }}</div>
+                      <span class="mt-1 inline-flex rounded-full border px-2 py-1 text-xs" :class="statusClass(proxy.serviceStatus)">
+                        {{ proxy.serviceStatus || "unknown" }}
+                      </span>
                     </td>
                     <td class="px-3 py-3">
                       <button class="rounded-full border border-rose-400/30 px-3 py-1 text-xs text-rose-200 hover:bg-rose-400/10" @click="deleteProxy(proxy)">

@@ -108,12 +108,115 @@ class Agent:
         response.raise_for_status()
 
     def heartbeat_http(self) -> None:
+        health = self.collect_health()
         response = self.session.post(
             self.manager_url("/api/agent/heartbeat"),
-            json={"clientId": self.client_id, "currentVersion": self.local_version, "frpcStatus": "running"},
+            json={
+                "clientId": self.client_id,
+                "currentVersion": self.local_version,
+                "frpcStatus": health["frpcStatus"],
+                "serviceStatus": health["serviceStatus"],
+                "services": health["services"],
+                "message": health["message"],
+            },
             timeout=10,
         )
         response.raise_for_status()
+
+    def service_definitions(self) -> list[dict[str, Any]]:
+        services = self.config.get("services")
+        if isinstance(services, list) and services:
+            return services
+        service_url = self.config.get("serviceHealthUrl", "http://127.0.0.1:8080")
+        return [
+            {
+                "id": "service",
+                "name": "Service",
+                "localIP": "127.0.0.1",
+                "localPort": 8080,
+                "healthUrl": service_url,
+            }
+        ]
+
+    def collect_service_health(self) -> tuple[str, list[dict[str, Any]], list[str]]:
+        service_results = []
+        messages = []
+        for index, service in enumerate(self.service_definitions(), start=1):
+            service_id = str(service.get("id") or f"service-{index}")
+            service_name = str(service.get("name") or service_id)
+            health_url = str(service.get("healthUrl") or self.config.get("serviceHealthUrl", "http://127.0.0.1:8080"))
+            result = {
+                "id": service_id,
+                "name": service_name,
+                "localIP": str(service.get("localIP") or "127.0.0.1"),
+                "localPort": int(service.get("localPort") or 0),
+                "healthUrl": health_url,
+                "status": "running",
+                "message": "ok",
+            }
+            try:
+                response = self.session.get(health_url, timeout=3)
+                if response.status_code >= 400:
+                    result["status"] = "error"
+                    result["message"] = f"status {response.status_code}"
+            except Exception as exc:
+                result["status"] = "down"
+                result["message"] = f"unreachable: {exc}"
+
+            if result["message"] != "ok":
+                messages.append(f"{service_id} {result['message']}")
+            service_results.append(result)
+
+        running_count = sum(1 for service in service_results if service["status"] == "running")
+        if running_count == len(service_results):
+            service_status = "running"
+        elif running_count > 0:
+            service_status = "degraded"
+        else:
+            service_status = "down"
+        return service_status, service_results, messages
+
+    def collect_health(self) -> dict[str, Any]:
+        frpc_status = "running"
+        messages = []
+
+        try:
+            response = self.session.get(
+                f"{self.config['frpcAdminUrl'].rstrip('/')}/api/status",
+                auth=(self.config["frpcAdminUser"], self.config["frpcAdminPassword"]),
+                timeout=3,
+            )
+            if response.status_code >= 400:
+                frpc_status = "error"
+                messages.append(f"frpc admin status {response.status_code}")
+        except Exception as exc:
+            frpc_status = "down"
+            messages.append(f"frpc admin unreachable: {exc}")
+
+        service_status, service_results, service_messages = self.collect_service_health()
+        messages.extend(service_messages)
+
+        return {
+            "frpcStatus": frpc_status,
+            "serviceStatus": service_status,
+            "services": service_results,
+            "message": "; ".join(messages) if messages else "ok",
+        }
+
+    def send_health_report(self) -> None:
+        if not self.ws:
+            return
+        health = self.collect_health()
+        self.ws.send(
+            json.dumps(
+                {
+                    "type": "HEALTH_REPORT",
+                    "clientId": self.client_id,
+                    "currentVersion": self.local_version,
+                    **health,
+                }
+            )
+        )
 
     def sync_once(self, force: bool = False) -> None:
         with self.sync_lock:
@@ -148,6 +251,8 @@ class Agent:
             return
         if message.get("type") == "CONFIG_UPDATED":
             threading.Thread(target=self.sync_once, daemon=True).start()
+        elif message.get("type") == "HEALTH_CHECK":
+            threading.Thread(target=self.send_health_report, daemon=True).start()
         elif message.get("type") == "ERROR":
             print(f"[{self.client_id}] websocket error: {message.get('message')}")
 

@@ -23,10 +23,10 @@ function statusClass(status) {
   if (["online", "running", "success"].includes(status)) {
     return "border-emerald-400/50 bg-emerald-400/10 text-emerald-200";
   }
-  if (["pending", "reloading"].includes(status)) {
+  if (["pending", "reloading", "checking", "degraded"].includes(status)) {
     return "border-amber-400/50 bg-amber-400/10 text-amber-100";
   }
-  if (["failed", "error"].includes(status)) {
+  if (["failed", "error", "down", "offline"].includes(status)) {
     return "border-rose-400/50 bg-rose-400/10 text-rose-200";
   }
   return "border-slate-600 bg-slate-800/70 text-slate-300";
@@ -82,12 +82,33 @@ function statusClass(status) {
                 <div class="text-base font-semibold text-white">{{ client.name }}</div>
                 <div class="mt-1 font-mono text-xs text-slate-500">{{ client.id }}</div>
               </div>
-              <span class="rounded-full border px-3 py-1 text-xs" :class="statusClass(client.status)">
-                {{ client.status }}
+              <span class="rounded-full border px-3 py-1 text-xs" :class="statusClass(client.agentStatus)">
+                Agent {{ client.agentStatus || client.status }}
               </span>
             </div>
 
-            <div class="mt-4 grid grid-cols-2 gap-3 text-xs">
+            <div class="mt-4 grid grid-cols-3 gap-3 text-xs">
+              <div class="rounded-2xl bg-slate-950/70 p-3">
+                <div class="text-slate-500">Agent</div>
+                <div class="mt-2 inline-flex rounded-full border px-2 py-1 text-[11px]" :class="statusClass(client.agentStatus)">
+                  {{ client.agentStatus || "unknown" }}
+                </div>
+              </div>
+              <div class="rounded-2xl bg-slate-950/70 p-3">
+                <div class="text-slate-500">frpc</div>
+                <div class="mt-2 inline-flex rounded-full border px-2 py-1 text-[11px]" :class="statusClass(client.frpcStatus)">
+                  {{ client.frpcStatus || "unknown" }}
+                </div>
+              </div>
+              <div class="rounded-2xl bg-slate-950/70 p-3">
+                <div class="text-slate-500">Service</div>
+                <div class="mt-2 inline-flex rounded-full border px-2 py-1 text-[11px]" :class="statusClass(client.serviceStatus)">
+                  {{ client.serviceStatus || "unknown" }}
+                </div>
+              </div>
+            </div>
+
+            <div class="mt-3 grid grid-cols-2 gap-3 text-xs">
               <div class="rounded-2xl bg-slate-950/70 p-3">
                 <div class="text-slate-500">配置版本</div>
                 <div class="mt-1 text-slate-200">v{{ client.configVersion }}</div>
@@ -95,6 +116,26 @@ function statusClass(status) {
               <div class="rounded-2xl bg-slate-950/70 p-3">
                 <div class="text-slate-500">已应用</div>
                 <div class="mt-1 text-slate-200">v{{ client.appliedVersion }}</div>
+              </div>
+            </div>
+
+            <div v-if="client.healthMessage && client.healthMessage !== 'ok'" class="mt-3 rounded-2xl border border-amber-400/20 bg-amber-400/10 p-3 text-xs leading-5 text-amber-100">
+              {{ client.healthMessage }}
+            </div>
+
+            <div class="mt-4 grid gap-2 text-xs">
+              <div
+                v-for="service in client.services || []"
+                :key="service.id"
+                class="flex items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-950/70 px-3 py-2"
+              >
+                <div>
+                  <div class="font-semibold text-slate-200">{{ service.name }}</div>
+                  <div class="font-mono text-[11px] text-slate-500">{{ service.localIP }}:{{ service.localPort }}</div>
+                </div>
+                <span class="rounded-full border px-2 py-1 text-[11px]" :class="statusClass(service.status)">
+                  {{ service.status }}
+                </span>
               </div>
             </div>
 
@@ -116,6 +157,12 @@ function statusClass(status) {
                 <div class="mt-3 grid gap-2 font-mono text-xs text-slate-400">
                   <div>公网入口: <span class="text-sky-200">{{ proxy.remote }}</span></div>
                   <div>本地服务: <span class="text-emerald-200">{{ proxy.local }}</span></div>
+                  <div>
+                    服务状态:
+                    <span class="inline-flex rounded-full border px-2 py-0.5 text-[11px]" :class="statusClass(proxy.serviceStatus)">
+                      {{ proxy.serviceName || "未匹配" }} · {{ proxy.serviceStatus || "unknown" }}
+                    </span>
+                  </div>
                 </div>
               </div>
             </div>

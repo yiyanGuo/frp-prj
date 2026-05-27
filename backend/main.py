@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import sqlite3
 import time
+import asyncio
+import json
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -26,6 +28,7 @@ PORT_POOL_START = int(os.getenv("PORT_POOL_START", "6000"))
 PORT_POOL_END = int(os.getenv("PORT_POOL_END", "6100"))
 FRONTEND_DIST_PATH = Path(os.getenv("FRONTEND_DIST_PATH", BASE_DIR / "frontend" / "dist"))
 CLIENT_OFFLINE_SECONDS = int(os.getenv("CLIENT_OFFLINE_SECONDS", "30"))
+HEALTH_CHECK_INTERVAL_SECONDS = int(os.getenv("HEALTH_CHECK_INTERVAL_SECONDS", "5"))
 
 
 app = FastAPI(title="FrpCloud Mini", version="2.0.0")
@@ -68,6 +71,9 @@ class AgentHeartbeat(BaseModel):
     clientId: str
     currentVersion: int = 0
     frpcStatus: str = "unknown"
+    serviceStatus: str = "unknown"
+    services: list[dict[str, Any]] = Field(default_factory=list)
+    message: str = ""
 
 
 @contextmanager
@@ -152,7 +158,24 @@ def init_db() -> None:
                 "INSERT OR IGNORE INTO port_pool (port, status, updated_at) VALUES (?, 'free', ?)",
                 (port, timestamp),
             )
+        ensure_client_health_columns(conn)
         seed_clients(conn)
+
+
+def ensure_client_health_columns(conn: sqlite3.Connection) -> None:
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(client_node)").fetchall()}
+    migrations = {
+        "agent_status": "ALTER TABLE client_node ADD COLUMN agent_status TEXT NOT NULL DEFAULT 'offline'",
+        "frpc_status": "ALTER TABLE client_node ADD COLUMN frpc_status TEXT NOT NULL DEFAULT 'unknown'",
+        "service_status": "ALTER TABLE client_node ADD COLUMN service_status TEXT NOT NULL DEFAULT 'unknown'",
+        "last_health_check": "ALTER TABLE client_node ADD COLUMN last_health_check INTEGER",
+        "last_health_report": "ALTER TABLE client_node ADD COLUMN last_health_report INTEGER",
+        "health_message": "ALTER TABLE client_node ADD COLUMN health_message TEXT",
+        "service_health_json": "ALTER TABLE client_node ADD COLUMN service_health_json TEXT",
+    }
+    for column, statement in migrations.items():
+        if column not in existing:
+            conn.execute(statement)
 
 
 def seed_clients(conn: sqlite3.Connection) -> None:
@@ -192,10 +215,77 @@ def log_operation(
 def normalize_client_status(client: dict[str, Any]) -> dict[str, Any]:
     last_heartbeat = client.get("last_heartbeat")
     if last_heartbeat and now() - int(last_heartbeat) <= CLIENT_OFFLINE_SECONDS:
-        client["status"] = "online"
+        client["agent_status"] = "online"
     elif client["id"] not in agent_connections:
-        client["status"] = "offline"
+        client["agent_status"] = "offline"
+    client["status"] = client.get("agent_status", "offline")
     return client
+
+
+def normalize_service_health(raw_services: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_services, list):
+        return []
+
+    services = []
+    for index, service in enumerate(raw_services, start=1):
+        if not isinstance(service, dict):
+            continue
+        local_port = service.get("localPort") or service.get("local_port") or 0
+        try:
+            local_port = int(local_port)
+        except (TypeError, ValueError):
+            local_port = 0
+
+        service_id = str(service.get("id") or f"service-{index}")
+        services.append(
+            {
+                "id": service_id,
+                "name": str(service.get("name") or service_id),
+                "localIP": str(service.get("localIP") or service.get("local_ip") or "127.0.0.1"),
+                "localPort": local_port,
+                "healthUrl": str(service.get("healthUrl") or service.get("health_url") or ""),
+                "status": str(service.get("status") or "unknown"),
+                "message": str(service.get("message") or ""),
+            }
+        )
+    return services
+
+
+def parse_service_health(raw_json: str | None) -> list[dict[str, Any]]:
+    if not raw_json:
+        return []
+    try:
+        return normalize_service_health(json.loads(raw_json))
+    except json.JSONDecodeError:
+        return []
+
+
+def service_status_for_proxy(services: list[dict[str, Any]], local_ip: str, local_port: int) -> dict[str, Any] | None:
+    for service in services:
+        if service["localIP"] == local_ip and service["localPort"] == local_port:
+            return service
+    return None
+
+
+def proxy_topology_item(proxy: dict[str, Any], services_by_client: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    matched_service = service_status_for_proxy(
+        services_by_client.get(proxy["client_id"], []),
+        proxy["local_ip"],
+        proxy["local_port"],
+    )
+    return {
+        "id": proxy["id"],
+        "clientId": proxy["client_id"],
+        "name": proxy["name"],
+        "type": proxy["type"],
+        "local": f"{proxy['local_ip']}:{proxy['local_port']}",
+        "remote": f"{FRPS_PUBLIC_ADDR}:{proxy['remote_port']}",
+        "remotePort": proxy["remote_port"],
+        "status": proxy["status"],
+        "serviceStatus": matched_service["status"] if matched_service else "unknown",
+        "serviceName": matched_service["name"] if matched_service else None,
+        "lastError": proxy["last_error"],
+    }
 
 
 def get_client(conn: sqlite3.Connection, client_id: str) -> dict[str, Any]:
@@ -220,14 +310,74 @@ def allocate_port(conn: sqlite3.Connection, requested: int | None) -> int:
     return int(row["port"])
 
 
-async def notify_agent(client_id: str, version: int) -> None:
+async def send_agent_message(client_id: str, message: dict[str, Any]) -> bool:
     websocket = agent_connections.get(client_id)
     if not websocket:
-        return
+        return False
     try:
-        await websocket.send_json({"type": "CONFIG_UPDATED", "clientId": client_id, "version": version})
+        await websocket.send_json(message)
+        return True
     except RuntimeError:
         agent_connections.pop(client_id, None)
+        return False
+
+
+async def notify_agent(client_id: str, version: int) -> None:
+    await send_agent_message(client_id, {"type": "CONFIG_UPDATED", "clientId": client_id, "version": version})
+
+
+async def health_check_loop() -> None:
+    while True:
+        await asyncio.sleep(HEALTH_CHECK_INTERVAL_SECONDS)
+        timestamp = now()
+        for client_id in list(agent_connections.keys()):
+            sent = await send_agent_message(client_id, {"type": "HEALTH_CHECK", "clientId": client_id, "ts": timestamp})
+            with db() as conn:
+                if sent:
+                    conn.execute(
+                        "UPDATE client_node SET last_health_check = ?, agent_status = 'checking', updated_at = ? WHERE id = ?",
+                        (timestamp, timestamp, client_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE client_node SET agent_status = 'offline', frpc_status = 'unknown', service_status = 'unknown', service_health_json = NULL, updated_at = ? WHERE id = ?",
+                        (timestamp, client_id),
+                    )
+
+
+def update_health_report(conn: sqlite3.Connection, client_id: str, message: dict[str, Any]) -> None:
+    timestamp = now()
+    frpc_status = message.get("frpcStatus", "unknown")
+    service_status = message.get("serviceStatus", "unknown")
+    detail = message.get("message", "")
+    services = normalize_service_health(message.get("services"))
+    current_version = int(message.get("currentVersion", 0))
+    conn.execute(
+        """
+        UPDATE client_node
+        SET agent_status = 'online',
+            frpc_status = ?,
+            service_status = ?,
+            last_health_report = ?,
+            last_heartbeat = ?,
+            applied_version = MAX(applied_version, ?),
+            health_message = ?,
+            service_health_json = ?,
+            updated_at = ?
+        WHERE id = ?
+        """,
+        (
+            frpc_status,
+            service_status,
+            timestamp,
+            timestamp,
+            current_version,
+            detail,
+            json.dumps(services, ensure_ascii=True),
+            timestamp,
+            client_id,
+        ),
+    )
 
 
 def build_agent_config(conn: sqlite3.Connection, client_id: str, current_version: int) -> dict[str, Any]:
@@ -270,6 +420,11 @@ def build_agent_config(conn: sqlite3.Connection, client_id: str, current_version
 @app.on_event("startup")
 def on_startup() -> None:
     init_db()
+
+
+@app.on_event("startup")
+async def start_health_checker() -> None:
+    asyncio.create_task(health_check_loop())
 
 
 @app.get("/api/clients")
@@ -427,7 +582,7 @@ def agent_report(payload: AgentReport) -> dict[str, Any]:
             conn.execute(
                 """
                 UPDATE client_node
-                SET applied_version = ?, last_report = ?, status = 'online', updated_at = ?
+                SET applied_version = ?, last_report = ?, status = 'online', agent_status = 'online', frpc_status = 'running', updated_at = ?
                 WHERE id = ?
                 """,
                 (payload.version, payload.message, timestamp, payload.clientId),
@@ -438,7 +593,7 @@ def agent_report(payload: AgentReport) -> dict[str, Any]:
             )
         else:
             conn.execute(
-                "UPDATE client_node SET last_report = ?, status = 'error', updated_at = ? WHERE id = ?",
+                "UPDATE client_node SET last_report = ?, status = 'error', agent_status = 'online', frpc_status = 'error', updated_at = ? WHERE id = ?",
                 (payload.message, timestamp, payload.clientId),
             )
             conn.execute(
@@ -453,13 +608,26 @@ def agent_report(payload: AgentReport) -> dict[str, Any]:
 def agent_heartbeat(payload: AgentHeartbeat) -> dict[str, Any]:
     with db() as conn:
         get_client(conn, payload.clientId)
+        service_messages = [
+            f"{service.get('id')} {service.get('message')}"
+            for service in payload.services
+            if service.get("message") and service.get("message") != "ok"
+        ]
+        message = payload.message or ("; ".join(service_messages) if service_messages else "ok")
+        update_health_report(
+            conn,
+            payload.clientId,
+            {
+                "currentVersion": payload.currentVersion,
+                "frpcStatus": payload.frpcStatus,
+                "serviceStatus": payload.serviceStatus,
+                "services": payload.services,
+                "message": message,
+            },
+        )
         conn.execute(
-            """
-            UPDATE client_node
-            SET status = 'online', last_heartbeat = ?, applied_version = MAX(applied_version, ?), last_report = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            (now(), payload.currentVersion, f"frpc: {payload.frpcStatus}", now(), payload.clientId),
+            "UPDATE client_node SET last_report = ? WHERE id = ?",
+            (f"frpc: {payload.frpcStatus}, service: {payload.serviceStatus}", payload.clientId),
         )
     return {"message": "Heartbeat accepted"}
 
@@ -477,7 +645,7 @@ async def agent_socket(websocket: WebSocket) -> None:
             await websocket.close(code=1008)
             return
         conn.execute(
-            "UPDATE client_node SET status = 'online', last_heartbeat = ?, updated_at = ? WHERE id = ?",
+            "UPDATE client_node SET status = 'online', agent_status = 'online', last_heartbeat = ?, updated_at = ? WHERE id = ?",
             (now(), now(), client_id),
         )
 
@@ -492,18 +660,24 @@ async def agent_socket(websocket: WebSocket) -> None:
                     conn.execute(
                         """
                         UPDATE client_node
-                        SET status = 'online', last_heartbeat = ?, applied_version = MAX(applied_version, ?), updated_at = ?
+                        SET status = 'online', agent_status = 'online', last_heartbeat = ?, applied_version = MAX(applied_version, ?), updated_at = ?
                         WHERE id = ?
                         """,
                         (now(), version, now(), client_id),
                     )
                 await websocket.send_json({"type": "HEARTBEAT_ACK", "ts": now()})
+            elif message.get("type") == "HEALTH_REPORT":
+                with db() as conn:
+                    update_health_report(conn, client_id, message)
     except WebSocketDisconnect:
         pass
     finally:
         agent_connections.pop(client_id, None)
         with db() as conn:
-            conn.execute("UPDATE client_node SET status = 'offline', updated_at = ? WHERE id = ?", (now(), client_id))
+            conn.execute(
+                "UPDATE client_node SET status = 'offline', agent_status = 'offline', frpc_status = 'unknown', service_status = 'unknown', service_health_json = NULL, updated_at = ? WHERE id = ?",
+                (now(), client_id),
+            )
 
 
 @app.get("/api/topology")
@@ -518,6 +692,10 @@ def topology() -> dict[str, Any]:
             for row in conn.execute("SELECT * FROM proxy_rule ORDER BY client_id, id").fetchall()
         ]
         used_ports = conn.execute("SELECT COUNT(*) AS count FROM port_pool WHERE status = 'used'").fetchone()["count"]
+        services_by_client = {
+            client["id"]: parse_service_health(client.get("service_health_json"))
+            for client in clients
+        }
         return {
             "server": {
                 "id": "frps",
@@ -532,27 +710,21 @@ def topology() -> dict[str, Any]:
                     "id": client["id"],
                     "name": client["name"],
                     "status": client["status"],
+                    "agentStatus": client.get("agent_status", "offline"),
+                    "frpcStatus": client.get("frpc_status", "unknown"),
+                    "serviceStatus": client.get("service_status", "unknown"),
                     "configVersion": client["config_version"],
                     "appliedVersion": client["applied_version"],
                     "lastHeartbeat": client["last_heartbeat"],
+                    "lastHealthCheck": client.get("last_health_check"),
+                    "lastHealthReport": client.get("last_health_report"),
+                    "healthMessage": client.get("health_message"),
                     "lastReport": client["last_report"],
+                    "services": services_by_client.get(client["id"], []),
                 }
                 for client in clients
             ],
-            "proxies": [
-                {
-                    "id": proxy["id"],
-                    "clientId": proxy["client_id"],
-                    "name": proxy["name"],
-                    "type": proxy["type"],
-                    "local": f"{proxy['local_ip']}:{proxy['local_port']}",
-                    "remote": f"{FRPS_PUBLIC_ADDR}:{proxy['remote_port']}",
-                    "remotePort": proxy["remote_port"],
-                    "status": proxy["status"],
-                    "lastError": proxy["last_error"],
-                }
-                for proxy in proxies
-            ],
+            "proxies": [proxy_topology_item(proxy, services_by_client) for proxy in proxies],
         }
 
 
